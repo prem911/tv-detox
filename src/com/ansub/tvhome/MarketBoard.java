@@ -241,13 +241,21 @@ final class MarketBoard {
             // NSE only while it trades, plus once at the start so a holiday still shows the last close.
             if (!haveNifty || nseLive(nseFrom, nseUntil, nseDays, System.currentTimeMillis())) {
                 stocks = prices();
+                boolean missing = false;
                 for (String[] s : STRIP) if (s[2].startsWith("nse:"))
-                    try { got.put(s[1], nseIndex(s[2].substring(4))); } catch (Exception ignored) {}
+                    try { got.put(s[1], nseIndex(s[2].substring(4))); } catch (Exception e) { missing = true; }
+                if (missing) try { // NSE failed or refused: Dhan, about 15 minutes behind
+                    Map<String, Quote> d = dhanIndices();
+                    for (String[] s : STRIP)
+                        if (s[2].startsWith("nse:") && !got.containsKey(s[1]) && d.containsKey(s[1])) got.put(s[1], d.get(s[1]));
+                } catch (Exception ignored) {}
             }
             try { got.put("GIFT NIFTY", gift()); } catch (Exception ignored) {}
             try {
                 Map<String, Quote> world = groww();
                 for (String[] s : STRIP) if (world.containsKey(s[2])) got.put(s[1], world.get(s[2]));
+                // NSE's GIFT Nifty failed: Groww's, from the same page as the world indices.
+                if (!got.containsKey("GIFT NIFTY") && world.containsKey("GIFT NIFTY")) got.put("GIFT NIFTY", world.get("GIFT NIFTY"));
             } catch (Exception ignored) {}
             if (stocks == null && shown != null && System.currentTimeMillis() - yearsAt > 24L * 60 * 60 * 1000)
                 stocks = new ArrayList<>(shown); // market closed: still refresh the 52-week numbers daily
@@ -371,7 +379,7 @@ final class MarketBoard {
         return out;
     }
 
-    static List<Stock> dhan() throws Exception {
+    private static JSONArray dhanPost(String query) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(DHAN).openConnection();
         c.setConnectTimeout(15000);
         c.setReadTimeout(15000);
@@ -379,25 +387,47 @@ final class MarketBoard {
         c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         c.setDoOutput(true);
         try {
-            c.getOutputStream().write(DHAN_QUERY.getBytes("UTF-8"));
-            JSONArray a = new JSONObject(read(c.getInputStream())).getJSONArray("data");
-            List<Stock> out = new ArrayList<>();
-            for (int i = 0; i < a.length(); i++) { // already in market-cap order, close to index weight
-                JSONObject o = a.getJSONObject(i);
-                Stock s = new Stock();
-                s.symbol = o.getString("Sym");
-                s.weight = a.length() - i;
-                s.price = o.getDouble("Ltp");
-                s.pct = o.getDouble("PPerchange");
-                s.high52 = o.getDouble("High1Yr");
-                s.low52 = o.getDouble("Low1Yr");
-                out.add(s);
-            }
-            if (out.size() < 50) throw new Exception("short list: " + out.size());
-            return out;
+            c.getOutputStream().write(query.getBytes("UTF-8"));
+            return new JSONObject(read(c.getInputStream())).getJSONArray("data");
         } finally {
             c.disconnect();
         }
+    }
+
+    // Nifty 50 (Dhan's id 13) and Nifty Bank (25), by strip label, for when NSE fails.
+    static Map<String, Quote> dhanIndices() throws Exception {
+        JSONArray a = dhanPost("{\"data\":{\"sort\":\"Sid\",\"sorder\":\"asc\",\"count\":5,\"pgno\":1,"
+                + "\"params\":[{\"field\":\"Sid\",\"op\":\"\",\"val\":\"13,25\"},{\"field\":\"Exch\",\"op\":\"\",\"val\":\"IDX\"}],"
+                + "\"fields\":[\"Sid\",\"Ltp\",\"PPerchange\",\"LastTradeTime\"]}}");
+        SimpleDateFormat f = new SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.US); // "04/12/2026 11:08:21", India time
+        f.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
+        Map<String, Quote> out = new HashMap<>();
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.getJSONObject(i);
+            int sid = o.getInt("Sid");
+            if (sid != 13 && sid != 25) continue;
+            out.put(sid == 13 ? "NIFTY 50" : "NIFTY BANK",
+                    quote(o.getDouble("Ltp"), o.getDouble("PPerchange"), f.parse(o.getString("LastTradeTime")).getTime()));
+        }
+        return out;
+    }
+
+    static List<Stock> dhan() throws Exception {
+        JSONArray a = dhanPost(DHAN_QUERY);
+        List<Stock> out = new ArrayList<>();
+        for (int i = 0; i < a.length(); i++) { // already in market-cap order, close to index weight
+            JSONObject o = a.getJSONObject(i);
+            Stock s = new Stock();
+            s.symbol = o.getString("Sym");
+            s.weight = a.length() - i;
+            s.price = o.getDouble("Ltp");
+            s.pct = o.getDouble("PPerchange");
+            s.high52 = o.getDouble("High1Yr");
+            s.low52 = o.getDouble("Low1Yr");
+            out.add(s);
+        }
+        if (out.size() < 50) throw new Exception("short list: " + out.size());
+        return out;
     }
 
     static List<Stock> nifty() throws Exception {
