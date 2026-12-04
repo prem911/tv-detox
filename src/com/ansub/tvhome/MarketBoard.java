@@ -243,14 +243,14 @@ final class MarketBoard {
                 stocks = prices();
                 boolean missing = false;
                 for (String[] s : STRIP) if (s[2].startsWith("nse:"))
-                    try { got.put(s[1], nseIndex(s[2].substring(4))); } catch (Exception e) { missing = true; }
+                    try { final String name = s[2].substring(4); got.put(s[1], nse(() -> nseIndex(name))); } catch (Exception e) { missing = true; }
                 if (missing) try { // NSE failed or refused: Dhan, about 15 minutes behind
                     Map<String, Quote> d = dhanIndices();
                     for (String[] s : STRIP)
                         if (s[2].startsWith("nse:") && !got.containsKey(s[1]) && d.containsKey(s[1])) got.put(s[1], d.get(s[1]));
                 } catch (Exception ignored) {}
             }
-            try { got.put("GIFT NIFTY", gift()); } catch (Exception ignored) {}
+            try { got.put("GIFT NIFTY", nse(MarketBoard::gift)); } catch (Exception ignored) {}
             try {
                 Map<String, Quote> world = groww();
                 for (String[] s : STRIP) if (world.containsKey(s[2])) got.put(s[1], world.get(s[2]));
@@ -330,12 +330,27 @@ final class MarketBoard {
 
     // ---- Sources ----
 
+    // After NSE refuses or fails, it's left alone for an hour and the backups are used, rather than
+    // asking it four times every refresh (which may be what keeps a block in place).
+    private static final long NSE_REST = 60 * 60 * 1000;
+    private volatile long nseRestUntil;
+
+    private <T> T nse(java.util.concurrent.Callable<T> call) throws Exception {
+        if (System.currentTimeMillis() < nseRestUntil) throw new Exception("NSE resting");
+        try {
+            return call.call();
+        } catch (Exception e) {
+            nseRestUntil = System.currentTimeMillis() + NSE_REST;
+            throw e;
+        }
+    }
+
     // On the fetch thread: the grid's prices from the primary source, the other as backup.
     private List<Stock> prices() {
         for (int i = 0; i < 2; i++) {
             try {
                 if ((i == 0) == (setting(3) == 1)) return keepYears(dhan());
-                return keepWeights(nifty());
+                return keepWeights(nse(MarketBoard::nifty));
             } catch (Exception ignored) {}
         }
         return null;
@@ -363,7 +378,7 @@ final class MarketBoard {
     // whichever source gives the prices).
     private List<Stock> merge(List<Stock> l) {
         if (System.currentTimeMillis() - weightsAt > 24L * 60 * 60 * 1000)
-            try { keepWeights(nifty()); } catch (Exception ignored) {}
+            try { keepWeights(nse(MarketBoard::nifty)); } catch (Exception ignored) {}
         if (System.currentTimeMillis() - yearsAt > 24L * 60 * 60 * 1000)
             try { keepYears(dhan()); } catch (Exception ignored) {}
         List<Stock> out = new ArrayList<>();
