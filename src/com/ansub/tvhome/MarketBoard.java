@@ -1,6 +1,5 @@
 package com.ansub.tvhome;
 
-import android.animation.ArgbEvaluator;
 import android.content.Context;
 import android.graphics.Paint;
 import android.graphics.Typeface;
@@ -40,7 +39,7 @@ import java.util.regex.Pattern;
 // The market board on the home screen: a scrolling strip of world indices and a Nifty 50 grid, one
 // equal box per stock in index-weight order, coloured by the day's change. Refreshed every 5 minutes
 // while Home is in front (every 5 minutes unless changed in Settings). Each box has a diamond along its bottom: where today's price sits
-// between its 52-week low (left) and high (right). A 24-hour clock sits top right.
+// between its 52-week low (left) and high (right). A 24-hour clock (seconds optional) sits top right.
 //
 // ponytail: all the sources are the websites' own data, not published APIs. NSE's index-tracker page
 // calls the JSON endpoints below; Groww's global-indices page embeds its quotes in __NEXT_DATA__.
@@ -75,16 +74,26 @@ final class MarketBoard {
             + "TECHM:TM4,TITAN:TI01,TMPV:TEL,TRENT:L,ULTRACEMCO:UTC";
     private static final int MC_THREADS = 6; // calls in flight at once
     // Settings > Market board: a label and its choices; the saved value is the choice's index.
-    // "Prices from" picks the grid's first source, the others are its backups.
+    // "Prices from" picks the grid's first source, the others are its backups. "Update style" is how
+    // a box shows its price moved: Bloomberg flashes the price and change; Robinhood rolls the digits
+    // that changed, like an odometer; Trading terminal highlights just the digits that changed; None
+    // just shows the new number. "Stock decimals" shows the grid's prices to the paisa (the strip
+    // always has two decimals).
     static final String[][] SETTINGS = {
         {"52-week marker", "On", "Off"},
-        {"Refresh every", "1 min", "2 min", "5 min", "10 min", "15 min"},
+        {"Refresh every", "15 sec", "30 sec", "1 min", "2 min", "5 min", "10 min", "15 min"},
         {"Colour cap", "±2%", "±3%", "±5%"},
         {"Prices from", "NSE", "Dhan", "Moneycontrol"},
+        {"Update style", "Bloomberg", "Robinhood", "Trading terminal", "None"},
+        {"Clock", "HH:mm:ss", "HH:mm"},
+        {"Stock decimals", "Off", "On"},
     };
-    private static final String[] SETTING_KEYS = {"board_marker", "board_refresh", "board_cap", "board_source"};
-    private static final int[] DEFAULTS = {0, 2, 1, 2};
-    private static final int[] REFRESH_MIN = {1, 2, 5, 10, 15};
+    private static final String[] SETTING_KEYS = {"board_marker", "board_refresh_2", "board_cap", "board_source", "board_style", "board_clock", "board_decimals"};
+    // "board_refresh" held an index into {1, 2, 5, 10, 15} minutes; "board_refresh_2" has 15 and 30
+    // seconds in front, so an old choice moves up by two.
+    private static final String OLD_REFRESH = "board_refresh";
+    private static final int[] DEFAULTS = {0, 4, 1, 2, 0, 0, 0};
+    private static final int[] REFRESH_SEC = {15, 30, 60, 120, 300, 600, 900};
     private static final double[] CAPS = {2, 3, 5};
     // NSE drops connections that don't look like a browser.
     private static final String UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -133,13 +142,16 @@ final class MarketBoard {
     private final Map<String, Double> weights = new HashMap<>(); // symbol -> index weight, from NSE
     private volatile long yearsAt, weightsAt; // when the 52-week numbers and the weights were last fetched
     private final Map<String, Double> lastPrice = new HashMap<>(); // to flash the boxes that moved
+    private final Map<String, Double> lastPct = new HashMap<>();
+    private final Map<String, Double> lastQuote = new HashMap<>(); // strip label -> last value shown
+    private static final int STRIP_VALUE = 0xB0FFFFFF; // a strip card's value, grey under its change
     // Moneycontrol's id for each NSE symbol: MC_IDS, and any found since (saved).
     private final Map<String, String> mcIds = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile long mcSearchedAt; // a stock without an id is searched for at most once a day
     private volatile long filledAt; // when the whole grid was last fetched in one go
     // The grid's boxes by symbol, so one stock can be redrawn without the rest.
     private final Map<String, Cell> cells = new HashMap<>();
-    private static final class Cell { LinearLayout box; TextView name, price, pct; View diamond; int x, y, w, h; }
+    private static final class Cell { FrameLayout row; LinearLayout box; TextView name; TickText price, pct; View diamond; int x, y, w, h; }
     private volatile List<Stock> shown;
     // Testing only (install with --ez demo true): no network, about a dozen random prices move every 30s.
     private boolean demo;
@@ -148,13 +160,26 @@ final class MarketBoard {
         return ctx.getSharedPreferences(MainActivity.PREFS, 0).getInt(SETTING_KEYS[i], DEFAULTS[i]);
     }
 
-    private long refresh() { return REFRESH_MIN[setting(1)] * 60 * 1000L; }
+    private long refresh() { return REFRESH_SEC[setting(1)] * 1000L; }
+
+    // A fixed width (digits are all one width): a clock that sizes itself to its text makes Android
+    // lay out the whole screen again every time it ticks, every second with seconds on.
+    private void showClockFormat() {
+        String f = setting(5) == 0 ? "HH:mm:ss" : "HH:mm";
+        clock.setFormat12Hour(f);
+        clock.setFormat24Hour(f);
+        android.view.ViewGroup.LayoutParams lp = clock.getLayoutParams();
+        if (lp == null) return;
+        lp.width = (int) Math.ceil(clock.getPaint().measureText(f.replaceAll("[Hms]", "0"))) + px(2);
+        clock.requestLayout();
+    }
 
     // Saves a setting and shows it at once: the grid redrawn, the next refresh moved, or a fetch
     // from the newly chosen source.
     void set(int i, int choice) {
         ctx.getSharedPreferences(MainActivity.PREFS, 0).edit().putInt(SETTING_KEYS[i], choice).apply();
         if (i == 1) nextFetch = Math.min(nextFetch, lastFetch + refresh());
+        else if (i == 5) showClockFormat();
         else if (i == 3) nextFetch = System.currentTimeMillis();
         else if (shown != null) showGrid(shown);
     }
@@ -202,21 +227,26 @@ final class MarketBoard {
 
         grid = new FrameLayout(ctx);
         // No background: the gaps between boxes show the wallpaper.
-        // Drawn once into a GPU layer and reused every frame while the strip moves; redrawn only when
-        // the boxes change. Same for each strip card (the whole row is too wide for one layer).
-        grid.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        // Each row of boxes is drawn once into a GPU layer and reused every frame while the strip
+        // moves (a layer per row costs the GPU far less than one per box). Same for each strip card
+        // (the strip is too wide for one layer). While a box animates its row gives up its layer:
+        // see unlayered(). Prices arrive roughly in grid order, so usually only a row or two at once.
         root.addView(grid, at(0, px(GRID_TOP), width, px(BOTTOM - GRID_TOP)));
 
         clock = new android.widget.TextClock(ctx); // 24-hour, in the date's size and grey
-        clock.setFormat12Hour("HH:mm");
-        clock.setFormat24Hour("HH:mm");
+        android.content.SharedPreferences prefs = ctx.getSharedPreferences(MainActivity.PREFS, 0);
+        if (prefs.contains(OLD_REFRESH) && !prefs.contains(SETTING_KEYS[1]))
+            prefs.edit().putInt(SETTING_KEYS[1], prefs.getInt(OLD_REFRESH, 2) + 2).remove(OLD_REFRESH).apply();
+        showClockFormat();
         clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(30));
         clock.setTextColor(0xA8FFFFFF);
         clock.setTypeface(regular);
         clock.setFontFeatureSettings("tnum");
+        clock.setGravity(Gravity.END);
         FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
         cp.topMargin = px(44); // level with the date
         root.addView(clock, cp);
+        showClockFormat(); // again, now it has layout params: the fixed width
         loadHolidays();
         for (String w : ctx.getSharedPreferences(MainActivity.PREFS, 0).getString("board_weights", "").split(","))
             if (w.indexOf(':') > 0)
@@ -260,6 +290,8 @@ final class MarketBoard {
         lastFetch = System.currentTimeMillis();
         nextFetch = lastFetch + refresh();
         new Thread(() -> {
+            // Below the screen's threads: the 4-core TV otherwise drops frames while this parses.
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             // Each source on its own, so one failing keeps the others (and its last good numbers).
             final Map<String, Quote> got = new HashMap<>();
             List<Stock> stocks = null;
@@ -304,7 +336,7 @@ final class MarketBoard {
             final boolean any = streamed;
             ui.post(() -> {
                 fetching = false;
-                if (st == null && !any && got.isEmpty()) nextFetch = System.currentTimeMillis() + RETRY;
+                if (st == null && !any && got.isEmpty()) nextFetch = System.currentTimeMillis() + Math.min(RETRY, refresh());
                 quotes.putAll(got);
                 showStrip();
                 if (st != null) {
@@ -465,6 +497,7 @@ final class MarketBoard {
         for (final String sym : symbols) {
             final String id = mcIds.get(sym);
             if (id != null) pool.execute(() -> {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                 try { done.stock(moneycontrol(sym, id)); n.incrementAndGet(); } catch (Exception ignored) {}
             });
         }
@@ -703,15 +736,18 @@ final class MarketBoard {
 
         LinearLayout bottom = new LinearLayout(ctx);
         bottom.setGravity(Gravity.BOTTOM);
-        TextView v = text(px(21), 0xB0FFFFFF, regular);
+        TickText v = tick(px(21), regular);
+        v.setTextColor(STRIP_VALUE);
+        v.setPadding(px(6), 0, px(6), 0); // room for the update highlight
         v.setTag("value");
         v.setText("—");
         v.setFontFeatureSettings("tnum");
-        bottom.addView(v, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView c = text(px(29), 0xFFFFFFFF, semibold);
+        bottom.addView(withHot(v, Gravity.START | Gravity.CENTER_VERTICAL), new LinearLayout.LayoutParams(0, -2, 1));
+        TickText c = tick(px(29), semibold);
+        c.setPadding(px(6), 0, px(6), 0);
         c.setTag("pct");
         c.setFontFeatureSettings("tnum");
-        bottom.addView(c);
+        bottom.addView(withHot(c, Gravity.CENTER));
         card.addView(bottom);
         dot(dot, false);
         return card;
@@ -724,11 +760,19 @@ final class MarketBoard {
             Quote q = e.getValue();
             List<View> l = cards.get(e.getKey());
             if (l == null) continue;
+            Double was = lastQuote.put(e.getKey(), q.value);
+            boolean moved = was != null && was != q.value; // shown in the "Update style", like the grid
+            int ink = q.pct >= 0 ? 0xFF3DDC84 : 0xFFFF6B6B;
             for (View card : l) {
-                ((TextView) card.findViewWithTag("value")).setText(two.format(q.value));
-                TextView c = card.findViewWithTag("pct");
+                TickText v = card.findViewWithTag("value"), c = card.findViewWithTag("pct");
+                String oldV = v.getText().toString(), oldC = c.getText().toString();
+                v.setText(two.format(q.value));
                 c.setText(String.format(Locale.US, "%s %.2f%%", q.pct >= 0 ? "▲" : "▼", Math.abs(q.pct)));
-                c.setTextColor(q.pct >= 0 ? 0xFF3DDC84 : 0xFFFF6B6B);
+                c.setTextColor(ink);
+                if (moved) {
+                    tickle(q.value > was, v, oldV);
+                    tickle(q.value > was, c, oldC);
+                }
                 dot(card.findViewWithTag("dot"), now - q.time < OPEN_AGE);
             }
         }
@@ -753,14 +797,21 @@ final class MarketBoard {
         float widest = 1;
         for (Stock s : stocks) widest = Math.max(widest, paint.measureText(s.symbol));
         float nameSize = Math.min(px(40), px(100) * (w / COLS - gap - px(16)) / widest);
+        FrameLayout row = null;
         for (int i = 0; i < stocks.size(); i++) {
             Stock s = stocks.get(i);
             int c = i % COLS, r = i / COLS;
             int x = c * w / COLS, y = r * h / rows;
             int cw = (c + 1) * w / COLS - x - (c < COLS - 1 ? gap : 0);
             int ch = (r + 1) * h / rows - y - (r < rows - 1 ? gap : 0);
+            if (c == 0) {
+                row = new FrameLayout(ctx);
+                row.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                grid.addView(row, at(0, y, w, ch));
+            }
             Cell cell = new Cell();
-            cell.x = x; cell.y = y; cell.w = cw; cell.h = ch;
+            cell.row = row;
+            cell.x = x; cell.y = 0; cell.w = cw; cell.h = ch; // within its row
             cell.box = new LinearLayout(ctx);
             cell.box.setOrientation(LinearLayout.VERTICAL);
             cell.box.setGravity(Gravity.CENTER);
@@ -769,17 +820,17 @@ final class MarketBoard {
             cell.name.setSingleLine(true);
             cell.name.setText(s.symbol);
             cell.box.addView(cell.name);
-            cell.price = text(px(26), 0, PRICE_FONT);
+            cell.price = tick(px(26), PRICE_FONT);
             cell.price.setFontFeatureSettings("tnum");
             cell.price.setGravity(Gravity.CENTER);
             cell.price.setPadding(px(10), 0, px(10), 0); // room for the change highlight
-            cell.box.addView(cell.price, spaced());
-            cell.pct = text(px(28), 0, semibold);
+            cell.box.addView(withHot(cell.price, Gravity.CENTER), spaced());
+            cell.pct = tick(px(28), semibold);
             cell.pct.setFontFeatureSettings("tnum");
             cell.pct.setGravity(Gravity.CENTER);
             cell.pct.setPadding(px(10), 0, px(10), 0);
-            cell.box.addView(cell.pct, spaced());
-            grid.addView(cell.box, at(x, y, cw, ch));
+            cell.box.addView(withHot(cell.pct, Gravity.CENTER), spaced());
+            row.addView(cell.box, at(x, 0, cw, ch));
             cells.put(s.symbol, cell);
             paint(cell, s);
         }
@@ -793,19 +844,126 @@ final class MarketBoard {
         c.name.setTextColor(ink);
         c.price.setTextColor(ink);
         c.pct.setTextColor(ink);
-        c.price.setText(new DecimalFormat("#,##0").format(s.price));
-        c.pct.setText(String.format(Locale.US, "%s%.2f%%", s.pct >= 0 ? "+" : "−", Math.abs(s.pct)));
-        if (c.diamond != null) grid.removeView(c.diamond);
-        c.diamond = null;
+        c.price.setText(priceText(s.price));
+        c.pct.setText(pctText(s.pct));
+        // The diamond is added once at the box's left edge and then only moved and recoloured: adding
+        // and removing views makes Android lay out the whole screen again.
         if (s.high52 > s.low52 && setting(0) == 0) { // 52-week position: left edge = low, right edge = high
             int d = px(14), inset = px(14);
             double t = (s.price - s.low52) / (s.high52 - s.low52);
-            int dx = c.x + inset + (int) Math.round(t * (c.w - 2 * inset)) - d / 2;
-            c.diamond = diamond(ink & 0xC8FFFFFF);
-            grid.addView(c.diamond, at(dx, c.y + c.h - px(22), d, d));
+            if (c.diamond == null) {
+                c.diamond = diamond(0);
+                c.row.addView(c.diamond, at(c.x, c.y + c.h - px(22), d, d));
+            }
+            ((android.graphics.drawable.ShapeDrawable) c.diamond.getBackground()).getPaint().setColor(ink & 0xC8FFFFFF);
+            c.diamond.getBackground().invalidateSelf();
+            c.diamond.setTranslationX(inset + Math.round(t * (c.w - 2 * inset)) - d / 2);
+            c.diamond.setVisibility(View.VISIBLE);
+        } else if (c.diamond != null) {
+            c.diamond.setVisibility(View.GONE);
         }
-        Double was = lastPrice.put(s.symbol, s.price);
-        if (was != null && was != s.price) flash(s.price > was, ink, c.price, c.pct);
+        Double was = lastPrice.put(s.symbol, s.price), wasPct = lastPct.put(s.symbol, s.pct);
+        if (was == null || was == s.price) return;
+        boolean up = s.price > was;
+        // The old text from the old numbers, not from the box: a full redraw makes new boxes.
+        tickle(up, c.price, priceText(was));
+        tickle(up, c.pct, wasPct == null ? "" : pctText(wasPct));
+    }
+
+    // A number that moved, shown in the chosen "Update style": flashed, rolled or marked.
+    private void tickle(boolean up, TickText t, String old) {
+        if (setting(4) == 3) return; // None
+        if (setting(4) == 1) t.roll(old, up);
+        else highlight(up, t, old, setting(4) == 0);
+        unlayered(t, setting(4) == 1 ? TickText.ROLL_MS : 2500);
+    }
+
+    // While a box or strip card animates, the grid (or the card) draws straight to the screen
+    // instead of into its GPU layer, and gets the layer back when the last animation ends. A layer
+    // changing every frame is redrawn every frame, all of it, and this TV's GPU (a Mali-470) fell
+    // behind: the strip stuttered through each update. Drawn straight, nothing is redrawn: the
+    // animations only change how see-through the highlight copies are.
+    private final Map<View, Integer> animating = new HashMap<>();
+
+    private void unlayered(View t, long ms) {
+        View v = t;
+        while (v != null && v.getLayerType() != View.LAYER_TYPE_HARDWARE && !animating.containsKey(v))
+            v = v.getParent() instanceof View ? (View) v.getParent() : null;
+        if (v == null) return;
+        final View box = v;
+        Integer n = animating.get(box);
+        if (n == null) box.setLayerType(View.LAYER_TYPE_NONE, null);
+        animating.put(box, n == null ? 1 : n + 1);
+        ui.postDelayed(() -> {
+            int left = animating.get(box) - 1;
+            if (left > 0) { animating.put(box, left); return; }
+            animating.remove(box);
+            box.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        }, ms + 100);
+    }
+
+    private String priceText(double price) {
+        return new DecimalFormat(setting(6) == 1 ? "#,##0.00" : "#,##0").format(price);
+    }
+
+    private static String pctText(double pct) {
+        return String.format(Locale.US, "%s%.2f%%", pct >= 0 ? "+" : "−", Math.abs(pct));
+    }
+
+    // A number with its highlight copy on top: the same text in white on green or red, normally
+    // hidden. A flash or mark sets the copy up once and then only fades it out, which the GPU does
+    // without redrawing anything. (Fading the number's own colours meant redrawing its text every
+    // frame, and with a few dozen boxes at once the TV's CPU couldn't keep up: the strip stuttered.)
+    private FrameLayout withHot(TickText t, int gravity) {
+        FrameLayout w = new FrameLayout(ctx);
+        w.addView(t, new FrameLayout.LayoutParams(-2, -2, gravity));
+        TextView hot = new TextView(ctx) {
+            // Faded as one with its pill, not via an offscreen copy (slow on this GPU).
+            @Override public boolean hasOverlappingRendering() { return false; }
+        };
+        hot.setTextSize(TypedValue.COMPLEX_UNIT_PX, t.getTextSize());
+        hot.setTypeface(t.getTypeface());
+        hot.setIncludeFontPadding(false);
+        hot.setFontFeatureSettings("tnum");
+        hot.setPadding(t.getPaddingLeft(), t.getPaddingTop(), t.getPaddingRight(), t.getPaddingBottom());
+        hot.setTextColor(0xFFFFFFFF);
+        hot.setVisibility(View.INVISIBLE);
+        w.addView(hot, new FrameLayout.LayoutParams(-2, -2, gravity));
+        t.hot = hot;
+        return w;
+    }
+
+    // Bloomberg: the whole number on a pill. Trading terminal: from the first character that changed
+    // to the end, so a rise from 1,249 to 1,251 marks "51". Held a moment, then faded out.
+    private void highlight(boolean up, TickText t, String old, boolean whole) {
+        final TextView hot = t.hot;
+        String now = t.getText().toString();
+        int k = 0;
+        if (!whole && old.length() == now.length()) while (k < now.length() && old.charAt(k) == now.charAt(k)) k++;
+        if (k >= now.length()) return;
+        int colour = up ? 0xFF0A7F40 : 0xFFD12A3B; // white text reads at 4.5:1 or better on both
+        if (whole) {
+            GradientDrawable pill = new GradientDrawable();
+            pill.setCornerRadius(px(8));
+            pill.setColor(colour);
+            hot.setBackground(pill);
+            hot.setText(now);
+        } else {
+            hot.setBackground(null);
+            android.text.SpannableString sp = new android.text.SpannableString(now);
+            sp.setSpan(new android.text.style.ForegroundColorSpan(0), 0, k, 0); // the unchanged part shows through
+            sp.setSpan(new android.text.style.BackgroundColorSpan(colour), k, now.length(), 0);
+            hot.setText(sp);
+        }
+        hot.setAlpha(1);
+        hot.setVisibility(View.VISIBLE);
+        final int gen = ++t.hotGen;
+        final TickText owner = t;
+        tween(2500, f -> {
+            if (owner.hotGen != gen) return; // a newer change has taken over
+            hot.setAlpha(f < 0.4f ? 1 : 1 - (f - 0.4f) / 0.6f); // hold, then fade
+            if (f >= 1) hot.setVisibility(View.INVISIBLE);
+        });
     }
 
     // A single stock's new price, from Moneycontrol: only its box is redrawn.
@@ -842,27 +1000,6 @@ final class MarketBoard {
         View v = new View(ctx);
         v.setBackground(d);
         return v;
-    }
-
-    // Like a market ticker: when a price moves, its price and change get a green (up) or red (down)
-    // highlight with white text, held a moment, then faded back to the box as it was.
-    private void flash(boolean up, final int ink, final TextView... texts) {
-        final ArgbEvaluator argb = new ArgbEvaluator();
-        final GradientDrawable[] pills = new GradientDrawable[texts.length];
-        for (int i = 0; i < texts.length; i++) {
-            pills[i] = new GradientDrawable();
-            pills[i].setCornerRadius(px(8));
-            pills[i].setColor(up ? 0xFF0A7F40 : 0xFFD12A3B); // white text reads at 4.5:1 or better on both
-            texts[i].setBackground(pills[i]);
-        }
-        tween(2500, f -> {
-            float a = f < 0.4f ? 1 : 1 - (f - 0.4f) / 0.6f; // hold, then fade
-            for (int i = 0; i < texts.length; i++) {
-                pills[i].setAlpha(Math.round(255 * a));
-                texts[i].setTextColor((Integer) argb.evaluate(a, ink, 0xFFFFFFFF));
-                if (f >= 1) texts[i].setBackground(null);
-            }
-        });
     }
 
     interface Step { void at(float done); }
@@ -950,6 +1087,14 @@ final class MarketBoard {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); // as wide as the text: the box centres it
         lp.topMargin = px(5);
         return lp;
+    }
+
+    private TickText tick(int size, Typeface tf) {
+        TickText t = new TickText(ctx);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_PX, size);
+        t.setIncludeFontPadding(false);
+        t.setTypeface(tf);
+        return t;
     }
 
     private TextView text(int size, int color, Typeface tf) {
