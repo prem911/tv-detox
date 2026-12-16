@@ -42,7 +42,7 @@ import java.util.regex.Pattern;
 // while Home is in front (every 5 minutes unless changed in Settings). Each box has a diamond along its bottom: where today's price sits
 // between its 52-week low (left) and high (right). A 24-hour clock sits top right.
 //
-// ponytail: both sources are the websites' own data, not published APIs. NSE's index-tracker page
+// ponytail: all the sources are the websites' own data, not published APIs. NSE's index-tracker page
 // calls the JSON endpoints below; Groww's global-indices page embeds its quotes in __NEXT_DATA__.
 // If either site changes, those quotes stop updating (their open dots go grey) until this is fixed.
 final class MarketBoard {
@@ -56,17 +56,34 @@ final class MarketBoard {
             + "\"params\":[{\"field\":\"idxlist.Indexid\",\"op\":\"\",\"val\":\"13\"},"
             + "{\"field\":\"Exch\",\"op\":\"\",\"val\":\"NSE\"},{\"field\":\"OgInst\",\"op\":\"\",\"val\":\"ES\"}],"
             + "\"fields\":[\"Sym\",\"Ltp\",\"PPerchange\",\"High1Yr\",\"Low1Yr\",\"LastTradeTime\"]}}";
+    // Moneycontrol: each stock's page (e.g. moneycontrol.com/india/stockpricequote/.../SPI) loads its
+    // price from MC_PRICE + its id, live, with the 52-week high and low. One call per stock, so each
+    // box is updated as its answer comes in rather than waiting for all 50. The ids (SPI for
+    // SUNPHARMA) are below, as listed on Moneycontrol's Nifty 50 gainers and losers pages in Dec 2026;
+    // a stock that joins the index later is looked up with MC_SEARCH. (www.moneycontrol.com itself
+    // refuses after a few quick requests, so the app doesn't read those pages; the feeds don't.)
+    // ponytail: unofficial, like the others.
+    private static final String MC_PRICE = "https://priceapi.moneycontrol.com/pricefeed/nse/equitycash/";
+    private static final String MC_INDEX = "https://priceapi.moneycontrol.com/pricefeed/notapplicable/inidicesindia/";
+    private static final String MC_SEARCH = "https://api.moneycontrol.com/mcapi/v1/stock/search?query=";
+    private static final String MC_IDS = "ADANIENT:AE01,ADANIPORTS:MPS,APOLLOHOSP:AHE,ASIANPAINT:API,AXISBANK:UTI10,"
+            + "BAJAJ-AUTO:BA06,BAJAJFINSV:BF04,BAJFINANCE:BAF,BEL:BE03,BHARTIARTL:BTV,BSE:B03,CIPLA:C,COALINDIA:CI29,"
+            + "DRREDDY:DRL,EICHERMOT:EM,ETERNAL:Z01,GRASIM:GI01,HCLTECH:HCL02,HDFCBANK:HDF01,HDFCLIFE:HSL01,"
+            + "HINDALCO:H,HINDUNILVR:HL,ICICIBANK:ICI02,INDIGO:IA05,INFY:IT,ITC:ITC,JIOFIN:JFS,JSWSTEEL:JVS,"
+            + "KOTAKBANK:KMF,LT:LT,M&M:MM,MARUTI:MU01,MAXHEALTH:MHI,NESTLEIND:NI,NTPC:NTP,ONGC:ONG,POWERGRID:PGC,"
+            + "RELIANCE:RI,SBILIFE:SLI03,SBIN:SBI,SHRIRAMFIN:STF,SUNPHARMA:SPI,TATACONSUM:TT,TATASTEEL:TIS,TCS:TCS,"
+            + "TECHM:TM4,TITAN:TI01,TMPV:TEL,TRENT:L,ULTRACEMCO:UTC";
+    private static final int MC_THREADS = 6; // calls in flight at once
     // Settings > Market board: a label and its choices; the saved value is the choice's index.
-    // "Prices from" picks the grid's first source, the other is its backup. Dhan gives the 52-week
-    // numbers once a day either way.
+    // "Prices from" picks the grid's first source, the others are its backups.
     static final String[][] SETTINGS = {
         {"52-week marker", "On", "Off"},
         {"Refresh every", "1 min", "2 min", "5 min", "10 min", "15 min"},
         {"Colour cap", "±2%", "±3%", "±5%"},
-        {"Prices from", "NSE", "Dhan"},
+        {"Prices from", "NSE", "Dhan", "Moneycontrol"},
     };
     private static final String[] SETTING_KEYS = {"board_marker", "board_refresh", "board_cap", "board_source"};
-    private static final int[] DEFAULTS = {0, 2, 1, 0};
+    private static final int[] DEFAULTS = {0, 2, 1, 2};
     private static final int[] REFRESH_MIN = {1, 2, 5, 10, 15};
     private static final double[] CAPS = {2, 3, 5};
     // NSE drops connections that don't look like a browser.
@@ -116,6 +133,13 @@ final class MarketBoard {
     private final Map<String, Double> weights = new HashMap<>(); // symbol -> index weight, from NSE
     private volatile long yearsAt, weightsAt; // when the 52-week numbers and the weights were last fetched
     private final Map<String, Double> lastPrice = new HashMap<>(); // to flash the boxes that moved
+    // Moneycontrol's id for each NSE symbol: MC_IDS, and any found since (saved).
+    private final Map<String, String> mcIds = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile long mcSearchedAt; // a stock without an id is searched for at most once a day
+    private volatile long filledAt; // when the whole grid was last fetched in one go
+    // The grid's boxes by symbol, so one stock can be redrawn without the rest.
+    private final Map<String, Cell> cells = new HashMap<>();
+    private static final class Cell { LinearLayout box; TextView name, price, pct; View diamond; int x, y, w, h; }
     private volatile List<Stock> shown;
     // Testing only (install with --ez demo true): no network, about a dozen random prices move every 30s.
     private boolean demo;
@@ -197,6 +221,8 @@ final class MarketBoard {
         for (String w : ctx.getSharedPreferences(MainActivity.PREFS, 0).getString("board_weights", "").split(","))
             if (w.indexOf(':') > 0)
                 weights.put(w.substring(0, w.lastIndexOf(':')), Double.parseDouble(w.substring(w.lastIndexOf(':') + 1)));
+        for (String w : (MC_IDS + "," + ctx.getSharedPreferences(MainActivity.PREFS, 0).getString("board_mc_ids", "")).split(","))
+            if (w.indexOf(':') > 0) mcIds.put(w.substring(0, w.lastIndexOf(':')), w.substring(w.lastIndexOf(':') + 1));
     }
 
     // Home came to the front: catch up if a refresh is due, and start the clock and the strip.
@@ -237,14 +263,28 @@ final class MarketBoard {
             // Each source on its own, so one failing keeps the others (and its last good numbers).
             final Map<String, Quote> got = new HashMap<>();
             List<Stock> stocks = null;
+            boolean streamed = false;
             refreshHolidays();
             // NSE only while it trades, plus once at the start so a holiday still shows the last close.
             if (!haveNifty || nseLive(nseFrom, nseUntil, nseDays, System.currentTimeMillis())) {
-                stocks = prices();
+                List<Stock> now = shown;
+                // Moneycontrol after the day's first fill: box by box, each shown as it arrives. The
+                // full fill picks up NSE's latest weights, and so any change to the index's stocks.
+                if (setting(3) == 2 && now != null && System.currentTimeMillis() - filledAt < 24L * 60 * 60 * 1000)
+                    streamed = stream(now) > now.size() / 2;
+                if (!streamed) stocks = prices(); // the whole grid at once
+                // Nifty 50 and Nifty Bank: Moneycontrol and NSE, in the order "Prices from" puts them,
+                // then Dhan, about 15 minutes behind.
+                boolean mcFirst = setting(3) == 2;
+                for (int pass = 0; pass < 2; pass++)
+                    for (String[] s : STRIP) {
+                        if (!s[2].startsWith("nse:") || got.containsKey(s[1])) continue;
+                        final String name = s[2].substring(4);
+                        try { got.put(s[1], (pass == 0) == mcFirst ? mcIndex(s[1]) : nse(() -> nseIndex(name))); } catch (Exception ignored) {}
+                    }
                 boolean missing = false;
-                for (String[] s : STRIP) if (s[2].startsWith("nse:"))
-                    try { final String name = s[2].substring(4); got.put(s[1], nse(() -> nseIndex(name))); } catch (Exception e) { missing = true; }
-                if (missing) try { // NSE failed or refused: Dhan, about 15 minutes behind
+                for (String[] s : STRIP) if (s[2].startsWith("nse:") && !got.containsKey(s[1])) missing = true;
+                if (missing) try {
                     Map<String, Quote> d = dhanIndices();
                     for (String[] s : STRIP)
                         if (s[2].startsWith("nse:") && !got.containsKey(s[1]) && d.containsKey(s[1])) got.put(s[1], d.get(s[1]));
@@ -261,13 +301,15 @@ final class MarketBoard {
                 stocks = new ArrayList<>(shown); // market closed: still refresh the 52-week numbers daily
             if (stocks != null) stocks = merge(stocks);
             final List<Stock> st = stocks;
+            final boolean any = streamed;
             ui.post(() -> {
                 fetching = false;
-                if (st == null && got.isEmpty()) nextFetch = System.currentTimeMillis() + RETRY;
+                if (st == null && !any && got.isEmpty()) nextFetch = System.currentTimeMillis() + RETRY;
                 quotes.putAll(got);
                 showStrip();
                 if (st != null) {
                     haveNifty = true;
+                    filledAt = System.currentTimeMillis();
                     showGrid(st);
                 }
             });
@@ -345,15 +387,121 @@ final class MarketBoard {
         }
     }
 
-    // On the fetch thread: the grid's prices from the primary source, the other as backup.
+    // On the fetch thread: the whole grid's prices from the primary source, the others as backups.
     private List<Stock> prices() {
-        for (int i = 0; i < 2; i++) {
+        int first = setting(3);
+        int[] order = first == 2 ? new int[] {2, 0, 1} : first == 1 ? new int[] {1, 0, 2} : new int[] {0, 2, 1};
+        for (int src : order) {
             try {
-                if ((i == 0) == (setting(3) == 1)) return keepYears(dhan());
-                return keepWeights(nse(MarketBoard::nifty));
+                if (src == 0) return keepWeights(nse(MarketBoard::nifty));
+                if (src == 1) return keepYears(dhan());
+                return keepYears(moneycontrolAll());
             } catch (Exception ignored) {}
         }
         return null;
+    }
+
+    // ---- Moneycontrol ----
+
+    // On the fetch thread: an id for any Nifty stock without one (it joined the index after MC_IDS
+    // was written), searched for at most once a day.
+    private void refreshMcIds() {
+        if (System.currentTimeMillis() - mcSearchedAt < 24L * 60 * 60 * 1000) return;
+        java.util.Set<String> want = new java.util.HashSet<>(weights.keySet());
+        List<Stock> now = shown;
+        if (now != null) for (Stock s : now) want.add(s.symbol);
+        boolean found = false;
+        for (String sym : want)
+            if (!mcIds.containsKey(sym)) try { mcIds.put(sym, mcSearch(sym)); found = true; } catch (Exception ignored) {}
+        mcSearchedAt = System.currentTimeMillis();
+        if (!found) return;
+        StringBuilder saved = new StringBuilder();
+        for (Map.Entry<String, String> e : mcIds.entrySet()) saved.append(e.getKey()).append(':').append(e.getValue()).append(',');
+        ctx.getSharedPreferences(MainActivity.PREFS, 0).edit().putString("board_mc_ids", saved.toString()).apply();
+    }
+
+    // The search matches names loosely, so each of the first few results is tried until the price
+    // feed says it's this NSE symbol.
+    static String mcSearch(String symbol) throws Exception {
+        JSONArray a = new JSONObject(get(MC_SEARCH + java.net.URLEncoder.encode(symbol, "UTF-8"))).getJSONArray("data");
+        for (int i = 0; i < Math.min(a.length(), 5); i++) {
+            String id = a.getJSONObject(i).getString("id");
+            try { moneycontrol(symbol, id); return id; } catch (Exception ignored) {}
+        }
+        throw new Exception("not found: " + symbol);
+    }
+
+    static Stock moneycontrol(String symbol, String id) throws Exception {
+        JSONObject o = new JSONObject(get(MC_PRICE + id)).getJSONObject("data");
+        String nse = o.optString("NSEID");
+        if (!nse.isEmpty() && !nse.equals(symbol)) throw new Exception(id + " is " + nse + ", not " + symbol);
+        Stock s = new Stock();
+        s.symbol = symbol;
+        s.price = o.getDouble("pricecurrent");
+        s.pct = o.getDouble("pricepercentchange");
+        s.high52 = o.optDouble("52H", 0);
+        s.low52 = o.optDouble("52L", 0);
+        s.weight = o.optDouble("MKTCAP", 0); // market cap: the order until NSE's weights are known
+        return s;
+    }
+
+    // Nifty 50 and Nifty Bank, by strip label.
+    static Quote mcIndex(String label) throws Exception {
+        JSONObject o = new JSONObject(get(MC_INDEX + (label.equals("NIFTY 50") ? "in%3BNSX" : "in%3Bnbx")))
+                .getJSONObject("data");
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US); // India time
+        f.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
+        return quote(o.getDouble("pricecurrent"), o.getDouble("pricepercentchange"), f.parse(o.getString("lastupd")).getTime());
+    }
+
+    interface Got { void stock(Stock s); }
+
+    // Asks for each symbol, MC_THREADS at a time, calling done with each answer as it comes in.
+    // Returns how many came back.
+    private int eachMc(List<String> symbols, final Got done) {
+        refreshMcIds();
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(MC_THREADS);
+        final java.util.concurrent.atomic.AtomicInteger n = new java.util.concurrent.atomic.AtomicInteger();
+        for (final String sym : symbols) {
+            final String id = mcIds.get(sym);
+            if (id != null) pool.execute(() -> {
+                try { done.stock(moneycontrol(sym, id)); n.incrementAndGet(); } catch (Exception ignored) {}
+            });
+        }
+        pool.shutdown();
+        try { pool.awaitTermination(2, java.util.concurrent.TimeUnit.MINUTES); } catch (InterruptedException ignored) {}
+        pool.shutdownNow();
+        return n.get();
+    }
+
+    // The whole grid, for the first fill: NSE's constituents if known, else MC_IDS. A stock
+    // Moneycontrol didn't answer for comes from Dhan.
+    private List<Stock> moneycontrolAll() throws Exception {
+        List<String> symbols = new ArrayList<>();
+        if (!weights.isEmpty()) symbols.addAll(weights.keySet());
+        else for (String w : MC_IDS.split(",")) symbols.add(w.substring(0, w.lastIndexOf(':')));
+        final List<Stock> out = java.util.Collections.synchronizedList(new ArrayList<Stock>());
+        eachMc(symbols, out::add);
+        if (out.size() < symbols.size() / 2) throw new Exception("Moneycontrol: " + out.size() + " of " + symbols.size());
+        java.util.Set<String> have = new java.util.HashSet<>();
+        for (Stock s : out) have.add(s.symbol);
+        if (have.size() < 50) try {
+            for (Stock s : dhan()) if (have.add(s.symbol) && (weights.isEmpty() || weights.containsKey(s.symbol))) out.add(s);
+        } catch (Exception ignored) {}
+        java.util.Collections.sort(out, (x, y) -> Double.compare(y.weight, x.weight));
+        return new ArrayList<>(out);
+    }
+
+    // After the first fill: each shown stock asked for again and its box redrawn as soon as it answers.
+    private int stream(List<Stock> now) {
+        List<String> symbols = new ArrayList<>();
+        for (Stock s : now) symbols.add(s.symbol);
+        int n = eachMc(symbols, s -> {
+            synchronized (years) { if (s.high52 > 0) years.put(s.symbol, new double[] {s.high52, s.low52}); }
+            ui.post(() -> showStock(s));
+        });
+        if (n == symbols.size()) yearsAt = System.currentTimeMillis();
+        return n;
     }
 
     // NSE's index weights, the grid's order. Saved, so a start-up where NSE fails keeps the order.
@@ -508,10 +656,13 @@ final class MarketBoard {
         c.setConnectTimeout(15000);
         c.setReadTimeout(15000);
         c.setRequestProperty("User-Agent", UA);
+        // No disconnect() after a good answer: the connection goes back to the pool, and the next call
+        // to the same site (Moneycontrol's 50 in a row) skips a new TLS handshake.
         try {
             return read(c.getInputStream());
-        } finally {
+        } catch (Exception e) {
             c.disconnect();
+            throw e;
         }
     }
 
@@ -592,9 +743,9 @@ final class MarketBoard {
 
     private void showGrid(List<Stock> stocks) {
         grid.removeAllViews();
+        cells.clear();
         int w = grid.getLayoutParams().width, h = grid.getLayoutParams().height, gap = Math.max(1, px(3));
         int rows = (stocks.size() + COLS - 1) / COLS;
-        DecimalFormat whole = new DecimalFormat("#,##0");
         // One size for every name: the widest symbol just fits its box on one line.
         Paint paint = new Paint();
         paint.setTypeface(NAME_FONT);
@@ -608,39 +759,73 @@ final class MarketBoard {
             int x = c * w / COLS, y = r * h / rows;
             int cw = (c + 1) * w / COLS - x - (c < COLS - 1 ? gap : 0);
             int ch = (r + 1) * h / rows - y - (r < rows - 1 ? gap : 0);
-            LinearLayout cell = new LinearLayout(ctx);
-            cell.setOrientation(LinearLayout.VERTICAL);
-            cell.setGravity(Gravity.CENTER);
-            int heat = shade(s.pct, CAPS[setting(2)]), ink = ink(heat);
-            cell.setBackgroundColor(heat);
-            TextView name = text(Math.round(nameSize), ink, NAME_FONT);
-            name.setGravity(Gravity.CENTER);
-            name.setSingleLine(true);
-            name.setText(s.symbol);
-            cell.addView(name);
-            TextView price = text(px(26), ink, PRICE_FONT);
-            price.setText(whole.format(s.price));
-            price.setFontFeatureSettings("tnum");
-            price.setGravity(Gravity.CENTER);
-            price.setPadding(px(10), 0, px(10), 0); // room for the change highlight
-            cell.addView(price, spaced());
-            TextView pct = text(px(28), ink, semibold);
-            pct.setText(String.format(Locale.US, "%s%.2f%%", s.pct >= 0 ? "+" : "−", Math.abs(s.pct)));
-            pct.setFontFeatureSettings("tnum");
-            pct.setGravity(Gravity.CENTER);
-            pct.setPadding(px(10), 0, px(10), 0);
-            cell.addView(pct, spaced());
-            grid.addView(cell, at(x, y, cw, ch));
-            if (s.high52 > s.low52 && setting(0) == 0) { // 52-week position: left edge = low, right edge = high
-                int d = px(14), inset = px(14);
-                double t = (s.price - s.low52) / (s.high52 - s.low52);
-                int dx = x + inset + (int) Math.round(t * (cw - 2 * inset)) - d / 2;
-                grid.addView(diamond(ink & 0xC8FFFFFF), at(dx, y + ch - px(22), d, d));
-            }
-            Double was = lastPrice.put(s.symbol, s.price);
-            if (was != null && was != s.price) flash(s.price > was, ink, price, pct);
+            Cell cell = new Cell();
+            cell.x = x; cell.y = y; cell.w = cw; cell.h = ch;
+            cell.box = new LinearLayout(ctx);
+            cell.box.setOrientation(LinearLayout.VERTICAL);
+            cell.box.setGravity(Gravity.CENTER);
+            cell.name = text(Math.round(nameSize), 0, NAME_FONT);
+            cell.name.setGravity(Gravity.CENTER);
+            cell.name.setSingleLine(true);
+            cell.name.setText(s.symbol);
+            cell.box.addView(cell.name);
+            cell.price = text(px(26), 0, PRICE_FONT);
+            cell.price.setFontFeatureSettings("tnum");
+            cell.price.setGravity(Gravity.CENTER);
+            cell.price.setPadding(px(10), 0, px(10), 0); // room for the change highlight
+            cell.box.addView(cell.price, spaced());
+            cell.pct = text(px(28), 0, semibold);
+            cell.pct.setFontFeatureSettings("tnum");
+            cell.pct.setGravity(Gravity.CENTER);
+            cell.pct.setPadding(px(10), 0, px(10), 0);
+            cell.box.addView(cell.pct, spaced());
+            grid.addView(cell.box, at(x, y, cw, ch));
+            cells.put(s.symbol, cell);
+            paint(cell, s);
         }
         shown = stocks;
+    }
+
+    // One box's colour, numbers and 52-week marker, flashed if its price moved.
+    private void paint(Cell c, Stock s) {
+        int heat = shade(s.pct, CAPS[setting(2)]), ink = ink(heat);
+        c.box.setBackgroundColor(heat);
+        c.name.setTextColor(ink);
+        c.price.setTextColor(ink);
+        c.pct.setTextColor(ink);
+        c.price.setText(new DecimalFormat("#,##0").format(s.price));
+        c.pct.setText(String.format(Locale.US, "%s%.2f%%", s.pct >= 0 ? "+" : "−", Math.abs(s.pct)));
+        if (c.diamond != null) grid.removeView(c.diamond);
+        c.diamond = null;
+        if (s.high52 > s.low52 && setting(0) == 0) { // 52-week position: left edge = low, right edge = high
+            int d = px(14), inset = px(14);
+            double t = (s.price - s.low52) / (s.high52 - s.low52);
+            int dx = c.x + inset + (int) Math.round(t * (c.w - 2 * inset)) - d / 2;
+            c.diamond = diamond(ink & 0xC8FFFFFF);
+            grid.addView(c.diamond, at(dx, c.y + c.h - px(22), d, d));
+        }
+        Double was = lastPrice.put(s.symbol, s.price);
+        if (was != null && was != s.price) flash(s.price > was, ink, c.price, c.pct);
+    }
+
+    // A single stock's new price, from Moneycontrol: only its box is redrawn.
+    private void showStock(Stock fresh) {
+        List<Stock> now = shown;
+        if (now == null) return;
+        for (int i = 0; i < now.size(); i++) {
+            if (!now.get(i).symbol.equals(fresh.symbol)) continue;
+            Stock s = copy(now.get(i));
+            s.price = fresh.price;
+            s.pct = fresh.pct;
+            if (fresh.high52 > fresh.low52) { s.high52 = Math.max(fresh.high52, s.price); s.low52 = Math.min(fresh.low52, s.price); }
+            List<Stock> next = new ArrayList<>(now);
+            next.set(i, s);
+            Cell c = cells.get(s.symbol);
+            if (c == null) { showGrid(next); return; }
+            shown = next;
+            paint(c, s);
+            return;
+        }
     }
 
     // A square turned 45 degrees.
