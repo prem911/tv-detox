@@ -42,8 +42,8 @@ import java.util.regex.Pattern;
 // between its 52-week low (left) and high (right). A 24-hour clock (seconds optional) sits top right.
 //
 // ponytail: all the sources are the websites' own data, not published APIs. NSE's index-tracker page
-// calls the JSON endpoints below; Groww's global-indices page embeds its quotes in __NEXT_DATA__.
-// If either site changes, those quotes stop updating (their open dots go grey) until this is fixed.
+// calls the JSON endpoints below; Groww's global-indices page embeds its quotes in __NEXT_DATA__;
+// Moneycontrol's Brent page and CNBC's quote pages load Brent and USD/INR from the feeds below. If a site changes, those quotes stop updating (their open dots go grey) until this is fixed.
 final class MarketBoard {
     private static final String NSE = "https://www.nseindia.in/api/NextApi/apiClient";
     private static final String GROWW = "https://groww.in/indices/global-indices";
@@ -64,6 +64,18 @@ final class MarketBoard {
     // ponytail: unofficial, like the others.
     private static final String MC_PRICE = "https://priceapi.moneycontrol.com/pricefeed/nse/equitycash/";
     private static final String MC_INDEX = "https://priceapi.moneycontrol.com/pricefeed/notapplicable/inidicesindia/";
+    // USD/INR as traded in India, from CNBC or else Moneycontrol: both stop at the 15:30 close. After
+    // that, x-rates.com's mid-market rate (xe's sister site), which moves until the weekend. Its page
+    // has only the rate, so the day's change is worked out against Moneycontrol's last close.
+    // ponytail: unofficial, like the others.
+    private static final String XRATES = "https://www.x-rates.com/calculator/?from=USD&to=INR&amount=1";
+    private static final long XRATES_EVERY = 60 * 1000; // its page is cached for a minute anyway
+    private static final String MC_USDINR = "https://priceapi.moneycontrol.com/pricefeed/notapplicable/currencyspot/%24%24%3BUSDINR";
+    // Brent's front month ($ a barrel), as moneycontrol.com/commodity/brent-crude-price?symbol=CO1:COM loads it.
+    private static final String MC_BRENT = "https://priceapi.moneycontrol.com/pricefeed/usMarket/commodity/CO1:COM";
+    // CNBC: ICE Brent's front month ($ a barrel) and USD/INR, in one call. ponytail: unofficial, like the others.
+    private static final String CNBC = "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
+            + "?symbols=%40LCO.1%7CINR%3D&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1";
     private static final String MC_SEARCH = "https://api.moneycontrol.com/mcapi/v1/stock/search?query=";
     private static final String MC_IDS = "ADANIENT:AE01,ADANIPORTS:MPS,APOLLOHOSP:AHE,ASIANPAINT:API,AXISBANK:UTI10,"
             + "BAJAJ-AUTO:BA06,BAJAJFINSV:BF04,BAJFINANCE:BAF,BEL:BE03,BHARTIARTL:BTV,BSE:B03,CIPLA:C,COALINDIA:CI29,"
@@ -106,12 +118,14 @@ final class MarketBoard {
             "https://raw.githubusercontent.com/prem911/tv-detox/main/holidays/holidays.json";
     private static final int NSE_EARLY = 15, NSE_LATE = 15; // minutes polled before the open and after the close
 
-    // Strip, east to west: flag, label, source ("nse:" index, "gift", or Groww's name), futures?
+    // Strip, east to west: flag, label, source ("nse:" or "bse:" index, "gift", "cnbc", or Groww's
+    // name), futures?
     private static final String[][] STRIP = {
         {"🇯🇵", "NIKKEI 225", "NIKKEI", ""}, {"🇰🇷", "KOSPI", "KOSPI", ""}, {"🇭🇰", "HANG SENG", "HANG SENG", ""},
         {"🇮🇳", "GIFT NIFTY", "gift", "fut"}, {"🇮🇳", "NIFTY 50", "nse:NIFTY 50", ""},
-        {"🇮🇳", "NIFTY BANK", "nse:NIFTY BANK", ""}, {"🇩🇪", "DAX", "DAX", ""}, {"🇫🇷", "CAC 40", "CAC", ""},
-        {"🇬🇧", "FTSE 100", "FTSE 100", ""}, {"🇺🇸", "DOW FUT", "Dow Futures", "fut"},
+        {"🇮🇳", "SENSEX", "bse:SENSEX", ""}, {"🇮🇳", "NIFTY BANK", "nse:NIFTY BANK", ""},
+        {"💱", "USD/INR", "cnbc", ""}, {"🇩🇪", "DAX", "DAX", ""}, {"🇫🇷", "CAC 40", "CAC", ""},
+        {"🇬🇧", "FTSE 100", "FTSE 100", ""}, {"🛢", "BRENT $", "cnbc", "fut"}, {"🇺🇸", "DOW FUT", "Dow Futures", "fut"},
         {"🇺🇸", "DOW JONES", "Dow", ""}, {"🇺🇸", "S&P 500", "S&P", ""},
     };
     private static final int COLS = 10;
@@ -147,6 +161,8 @@ final class MarketBoard {
     private static final int STRIP_VALUE = 0xB0FFFFFF; // a strip card's value, grey under its change
     // Moneycontrol's id for each NSE symbol: MC_IDS, and any found since (saved).
     private final Map<String, String> mcIds = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile Quote xratesQuote; // USD/INR after India's close, and when it was fetched
+    private volatile long xratesAt;
     private volatile long mcSearchedAt; // a stock without an id is searched for at most once a day
     private volatile long filledAt; // when the whole grid was last fetched in one go
     // The grid's boxes by symbol, so one stock can be redrawn without the rest.
@@ -306,23 +322,39 @@ final class MarketBoard {
                     streamed = stream(now) > now.size() / 2;
                 if (!streamed) stocks = prices(); // the whole grid at once
                 // Nifty 50 and Nifty Bank: Moneycontrol and NSE, in the order "Prices from" puts them,
-                // then Dhan, about 15 minutes behind.
+                // then Dhan, about 15 minutes behind. Sensex (BSE's, so not on NSE): Moneycontrol, then
+                // Dhan. BSE trades the same days and hours as NSE.
                 boolean mcFirst = setting(3) == 2;
                 for (int pass = 0; pass < 2; pass++)
                     for (String[] s : STRIP) {
-                        if (!s[2].startsWith("nse:") || got.containsKey(s[1])) continue;
+                        boolean bse = s[2].startsWith("bse:");
+                        if (!(s[2].startsWith("nse:") || bse && pass == 0) || got.containsKey(s[1])) continue;
                         final String name = s[2].substring(4);
-                        try { got.put(s[1], (pass == 0) == mcFirst ? mcIndex(s[1]) : nse(() -> nseIndex(name))); } catch (Exception ignored) {}
+                        try { got.put(s[1], bse || (pass == 0) == mcFirst ? mcIndex(s[1]) : nse(() -> nseIndex(name))); } catch (Exception ignored) {}
                     }
                 boolean missing = false;
-                for (String[] s : STRIP) if (s[2].startsWith("nse:") && !got.containsKey(s[1])) missing = true;
+                for (String[] s : STRIP) if (indian(s) && !got.containsKey(s[1])) missing = true;
                 if (missing) try {
                     Map<String, Quote> d = dhanIndices();
                     for (String[] s : STRIP)
-                        if (s[2].startsWith("nse:") && !got.containsKey(s[1]) && d.containsKey(s[1])) got.put(s[1], d.get(s[1]));
+                        if (indian(s) && !got.containsKey(s[1]) && d.containsKey(s[1])) got.put(s[1], d.get(s[1]));
                 } catch (Exception ignored) {}
             }
             try { got.put("GIFT NIFTY", nse(MarketBoard::gift)); } catch (Exception ignored) {}
+            try { got.put("BRENT $", mcBrent()); } catch (Exception ignored) {}
+            try { // USD/INR, and Brent if Moneycontrol's failed
+                for (Map.Entry<String, Quote> e : cnbc().entrySet())
+                    if (!got.containsKey(e.getKey())) got.put(e.getKey(), e.getValue());
+            } catch (Exception ignored) {}
+            if (!got.containsKey("USD/INR")) try { got.put("USD/INR", mcQuote(MC_USDINR)); } catch (Exception ignored) {}
+            Quote inr = got.get("USD/INR");
+            if (inr == null || System.currentTimeMillis() - inr.time > OPEN_AGE) { // India's market has closed
+                if (System.currentTimeMillis() - xratesAt > XRATES_EVERY) try {
+                    xratesQuote = xrates();
+                    xratesAt = System.currentTimeMillis();
+                } catch (Exception ignored) {}
+                if (xratesQuote != null && (inr == null || xratesQuote.time > inr.time)) got.put("USD/INR", xratesQuote);
+            }
             try {
                 Map<String, Quote> world = groww();
                 for (String[] s : STRIP) if (world.containsKey(s[2])) got.put(s[1], world.get(s[2]));
@@ -477,10 +509,18 @@ final class MarketBoard {
         return s;
     }
 
-    // Nifty 50 and Nifty Bank, by strip label.
+    // An Indian index the strip takes from Moneycontrol or Dhan: "nse:" or "bse:".
+    private static boolean indian(String[] s) { return s[2].startsWith("nse:") || s[2].startsWith("bse:"); }
+
+    // Nifty 50, Nifty Bank and Sensex, by strip label.
     static Quote mcIndex(String label) throws Exception {
-        JSONObject o = new JSONObject(get(MC_INDEX + (label.equals("NIFTY 50") ? "in%3BNSX" : "in%3Bnbx")))
-                .getJSONObject("data");
+        String id = label.equals("NIFTY 50") ? "in%3BNSX" : label.equals("SENSEX") ? "in%3BSEN" : "in%3Bnbx";
+        return mcQuote(MC_INDEX + id);
+    }
+
+    // Moneycontrol's price feed for an index or currency.
+    static Quote mcQuote(String url) throws Exception {
+        JSONObject o = new JSONObject(get(url)).getJSONObject("data");
         SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US); // India time
         f.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
         return quote(o.getDouble("pricecurrent"), o.getDouble("pricepercentchange"), f.parse(o.getString("lastupd")).getTime());
@@ -590,10 +630,10 @@ final class MarketBoard {
         }
     }
 
-    // Nifty 50 (Dhan's id 13) and Nifty Bank (25), by strip label, for when NSE fails.
+    // Nifty 50 (Dhan's id 13), Nifty Bank (25) and Sensex (51), by strip label, for when NSE fails.
     static Map<String, Quote> dhanIndices() throws Exception {
         JSONArray a = dhanPost("{\"data\":{\"sort\":\"Sid\",\"sorder\":\"asc\",\"count\":5,\"pgno\":1,"
-                + "\"params\":[{\"field\":\"Sid\",\"op\":\"\",\"val\":\"13,25\"},{\"field\":\"Exch\",\"op\":\"\",\"val\":\"IDX\"}],"
+                + "\"params\":[{\"field\":\"Sid\",\"op\":\"\",\"val\":\"13,25,51\"},{\"field\":\"Exch\",\"op\":\"\",\"val\":\"IDX\"}],"
                 + "\"fields\":[\"Sid\",\"Ltp\",\"PPerchange\",\"LastTradeTime\"]}}");
         SimpleDateFormat f = new SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.US); // "04/12/2026 11:08:21", India time
         f.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
@@ -601,8 +641,8 @@ final class MarketBoard {
         for (int i = 0; i < a.length(); i++) {
             JSONObject o = a.getJSONObject(i);
             int sid = o.getInt("Sid");
-            if (sid != 13 && sid != 25) continue;
-            out.put(sid == 13 ? "NIFTY 50" : "NIFTY BANK",
+            if (sid != 13 && sid != 25 && sid != 51) continue;
+            out.put(sid == 13 ? "NIFTY 50" : sid == 25 ? "NIFTY BANK" : "SENSEX",
                     quote(o.getDouble("Ltp"), o.getDouble("PPerchange"), f.parse(o.getString("LastTradeTime")).getTime()));
         }
         return out;
@@ -666,6 +706,55 @@ final class MarketBoard {
             out.put(o.getJSONObject("instrumentDetailDto").getString("name").trim(),
                     quote(p.getDouble("value"), p.getDouble("dayChangePerc"), p.getLong("tsInMillis")));
         }
+        return out;
+    }
+
+    static Quote mcBrent() throws Exception {
+        JSONObject o = new JSONObject(get(MC_BRENT)).getJSONObject("data");
+        return quote(Double.parseDouble(o.getString("current_price").replace(",", "")),
+                Double.parseDouble(o.getString("percent_change").replace(",", "")), o.getLong("lastupd_epoch"));
+    }
+
+    // USD/INR from x-rates.com's converter: "1.00 USD = 92.28<span>2911</span> INR Dec 17, 2026 11:29 UTC".
+    static Quote xrates() throws Exception {
+        String s = get(XRATES);
+        int i = s.indexOf("ccOutputTrail");
+        if (i < 0) throw new Exception("x-rates: no rate");
+        String t = s.substring(Math.max(0, i - 400), Math.min(s.length(), i + 800))
+                .replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ");
+        Matcher m = Pattern.compile("1\\.00 USD = ([0-9.,]+) ?([0-9]*) INR (\\w+ \\d+, \\d{4} \\d+:\\d+) UTC").matcher(t);
+        if (!m.find()) throw new Exception("x-rates: unreadable");
+        double rate = Double.parseDouble((m.group(1) + m.group(2)).replace(",", ""));
+        SimpleDateFormat f = new SimpleDateFormat("MMM d, yyyy HH:mm", Locale.US);
+        f.setTimeZone(TimeZone.getTimeZone("UTC"));
+        long time = f.parse(m.group(3)).getTime();
+        // The day's change, against India's last close before today: Moneycontrol's previous close
+        // once today has traded, else its last price (before the open, or on a holiday).
+        JSONObject o = new JSONObject(get(MC_USDINR)).getJSONObject("data");
+        SimpleDateFormat day = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        day.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
+        boolean today = o.getString("lastupd").startsWith(day.format(new java.util.Date()));
+        double base = o.getDouble(today ? "priceprevclose" : "pricecurrent");
+        return quote(rate, (rate / base - 1) * 100, time);
+    }
+
+    // Brent and USD/INR, by strip label. A quote that doesn't parse is left out.
+    static Map<String, Quote> cnbc() throws Exception {
+        JSONArray a = new JSONObject(get(CNBC)).getJSONObject("FormattedQuoteResult").getJSONArray("FormattedQuote");
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US); // "2026-12-17T11:41:38.000+0100"
+        Map<String, Quote> out = new HashMap<>();
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.getJSONObject(i);
+            String sym = o.optString("symbol");
+            String label = sym.equals("@LCO.1") ? "BRENT $" : sym.equals("INR=") ? "USD/INR" : null;
+            if (label == null) continue;
+            try {
+                out.put(label, quote(Double.parseDouble(o.getString("last").replace(",", "")),
+                        Double.parseDouble(o.getString("change_pct").replaceAll("[%+,]", "")),
+                        f.parse(o.getString("last_time")).getTime()));
+            } catch (Exception ignored) {}
+        }
+        if (out.isEmpty()) throw new Exception("CNBC: no quotes");
         return out;
     }
 
