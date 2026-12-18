@@ -54,7 +54,7 @@ final class MarketBoard {
     private static final String DHAN_QUERY = "{\"data\":{\"sort\":\"Mcap\",\"sorder\":\"desc\",\"count\":50,\"pgno\":1,"
             + "\"params\":[{\"field\":\"idxlist.Indexid\",\"op\":\"\",\"val\":\"13\"},"
             + "{\"field\":\"Exch\",\"op\":\"\",\"val\":\"NSE\"},{\"field\":\"OgInst\",\"op\":\"\",\"val\":\"ES\"}],"
-            + "\"fields\":[\"Sym\",\"Ltp\",\"PPerchange\",\"High1Yr\",\"Low1Yr\",\"LastTradeTime\"]}}";
+            + "\"fields\":[\"Sym\",\"Ltp\",\"PPerchange\",\"High\",\"Low\",\"High1Yr\",\"Low1Yr\",\"LastTradeTime\"]}}";
     // Moneycontrol: each stock's page (e.g. moneycontrol.com/india/stockpricequote/.../SPI) loads its
     // price from MC_PRICE + its id, live, with the 52-week high and low. One call per stock, so each
     // box is updated as its answer comes in rather than waiting for all 50. The ids (SPI for
@@ -90,7 +90,8 @@ final class MarketBoard {
     // a box shows its price moved: Bloomberg flashes the price and change; Robinhood rolls the digits
     // that changed, like an odometer; Trading terminal highlights just the digits that changed; None
     // just shows the new number. "Stock decimals" shows the grid's prices to the paisa (the strip
-    // always has two decimals).
+    // always has two decimals). "Keep TV awake" stops the screensaver and sleep while Home is in
+    // front (off by default: a still picture left for hours can burn into an OLED screen).
     static final String[][] SETTINGS = {
         {"52-week marker", "On", "Off"},
         {"Refresh every", "15 sec", "30 sec", "1 min", "2 min", "5 min", "10 min", "15 min"},
@@ -99,12 +100,13 @@ final class MarketBoard {
         {"Update style", "Bloomberg", "Robinhood", "Trading terminal", "None"},
         {"Clock", "HH:mm:ss", "HH:mm"},
         {"Stock decimals", "Off", "On"},
+        {"Keep TV awake", "Off", "On"},
     };
-    private static final String[] SETTING_KEYS = {"board_marker", "board_refresh_2", "board_cap", "board_source", "board_style", "board_clock", "board_decimals"};
+    private static final String[] SETTING_KEYS = {"board_marker", "board_refresh_2", "board_cap", "board_source", "board_style", "board_clock", "board_decimals", "board_awake"};
     // "board_refresh" held an index into {1, 2, 5, 10, 15} minutes; "board_refresh_2" has 15 and 30
     // seconds in front, so an old choice moves up by two.
     private static final String OLD_REFRESH = "board_refresh";
-    private static final int[] DEFAULTS = {0, 4, 1, 2, 0, 0, 0};
+    private static final int[] DEFAULTS = {0, 4, 1, 2, 0, 0, 0, 0};
     private static final int[] REFRESH_SEC = {15, 30, 60, 120, 300, 600, 900};
     private static final double[] CAPS = {2, 3, 5};
     // NSE drops connections that don't look like a browser.
@@ -134,7 +136,8 @@ final class MarketBoard {
     private static final int CARD_W = 300, CARD_GAP = 16, SPEED = 40; // SPEED: strip scroll, px per second
 
     static final class Quote { double value, pct; long time; }
-    static final class Stock { String symbol; double weight, price, pct, high52, low52; }
+    // dayHigh and dayLow: today's range, 0 if the source doesn't give it (NSE's list).
+    static final class Stock { String symbol; double weight, price, pct, high52, low52, dayHigh, dayLow; }
 
     private final Context ctx;
     private final float scale;
@@ -167,9 +170,19 @@ final class MarketBoard {
     private volatile long filledAt; // when the whole grid was last fetched in one go
     // The grid's boxes by symbol, so one stock can be redrawn without the rest.
     private final Map<String, Cell> cells = new HashMap<>();
-    private static final class Cell { FrameLayout row; LinearLayout box; TextView name; TickText price, pct; View diamond; int x, y, w, h; }
+    private static final class Cell {
+        FrameLayout row; LinearLayout box; TextView name; TickText price, pct; View diamond; int x, y, w, h;
+        FrameLayout badge; // a pill in the top corner with "52W HIGH" or "52W LOW" blinking in it: see showRecord()
+        TextView badgeText;
+        int gy; // the box's top within the grid (y is within its row)
+    }
+    // Boxes showing a 52-week record label, and the layer the labels blink on. See showRecord().
+    private final List<Cell> records = new ArrayList<>();
+    private FrameLayout badges; // over the rows, with no GPU layer of its own
+    private static final long BLINK_NS = 1_500_000_000L; // one blink: shown, faded out, back
     private volatile List<Stock> shown;
-    // Testing only (install with --ez demo true): no network, about a dozen random prices move every 30s.
+    // Testing only (install with --ez demo true): no network, about a dozen random prices move every 30s,
+    // and the first box is marked as a 52-week high, the last as a low.
     private boolean demo;
 
     int setting(int i) {
@@ -197,7 +210,17 @@ final class MarketBoard {
         if (i == 1) nextFetch = Math.min(nextFetch, lastFetch + refresh());
         else if (i == 5) showClockFormat();
         else if (i == 3) nextFetch = System.currentTimeMillis();
+        else if (i == 7) keepAwake();
         else if (shown != null) showGrid(shown);
+    }
+
+    // A window flag, so no permission: it holds only while Home's window is showing, and lets go as
+    // soon as an app opens. A TV's own power-off timer can still turn it off.
+    private void keepAwake() {
+        if (!(ctx instanceof android.app.Activity)) return;
+        android.view.Window w = ((android.app.Activity) ctx).getWindow();
+        if (setting(7) == 1) w.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else w.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     void setDemo(boolean on) {
@@ -237,6 +260,7 @@ final class MarketBoard {
                 if (lastFrame != 0) offset = (offset + (now - lastFrame) * speed) % loop;
                 lastFrame = now;
                 row.setTranslationX(-offset);
+                if (!records.isEmpty()) blink(now);
                 if (running) Choreographer.getInstance().postFrameCallback(this);
             }
         };
@@ -263,6 +287,7 @@ final class MarketBoard {
         cp.topMargin = px(44); // level with the date
         root.addView(clock, cp);
         showClockFormat(); // again, now it has layout params: the fixed width
+        keepAwake();
         loadHolidays();
         for (String w : ctx.getSharedPreferences(MainActivity.PREFS, 0).getString("board_weights", "").split(","))
             if (w.indexOf(':') > 0)
@@ -505,6 +530,8 @@ final class MarketBoard {
         s.pct = o.getDouble("pricepercentchange");
         s.high52 = o.optDouble("52H", 0);
         s.low52 = o.optDouble("52L", 0);
+        s.dayHigh = o.optDouble("HP", 0);
+        s.dayLow = o.optDouble("LP", 0);
         s.weight = o.optDouble("MKTCAP", 0); // market cap: the order until NSE's weights are known
         return s;
     }
@@ -607,6 +634,7 @@ final class MarketBoard {
             Stock s = copy(o);
             double[] y = years.get(s.symbol);
             if (y != null) { s.high52 = Math.max(y[0], s.price); s.low52 = Math.min(y[1], s.price); }
+            widen(s);
             Double w = weights.get(s.symbol);
             if (w != null) s.weight = w;
             out.add(s);
@@ -660,6 +688,8 @@ final class MarketBoard {
             s.pct = o.getDouble("PPerchange");
             s.high52 = o.getDouble("High1Yr");
             s.low52 = o.getDouble("Low1Yr");
+            s.dayHigh = o.optDouble("High", 0);
+            s.dayLow = o.optDouble("Low", 0);
             out.add(s);
         }
         if (out.size() < 50) throw new Exception("short list: " + out.size());
@@ -877,6 +907,8 @@ final class MarketBoard {
     private void showGrid(List<Stock> stocks) {
         grid.removeAllViews();
         cells.clear();
+        records.clear();
+        badges = new FrameLayout(ctx); // added after the rows, so drawn over them
         int w = grid.getLayoutParams().width, h = grid.getLayoutParams().height, gap = Math.max(1, px(3));
         int rows = (stocks.size() + COLS - 1) / COLS;
         // One size for every name: the widest symbol just fits its box on one line.
@@ -901,6 +933,7 @@ final class MarketBoard {
             Cell cell = new Cell();
             cell.row = row;
             cell.x = x; cell.y = 0; cell.w = cw; cell.h = ch; // within its row
+            cell.gy = y;
             cell.box = new LinearLayout(ctx);
             cell.box.setOrientation(LinearLayout.VERTICAL);
             cell.box.setGravity(Gravity.CENTER);
@@ -923,13 +956,13 @@ final class MarketBoard {
             cells.put(s.symbol, cell);
             paint(cell, s);
         }
+        grid.addView(badges, new FrameLayout.LayoutParams(-1, -1));
         shown = stocks;
     }
 
     // One box's colour, numbers and 52-week marker, flashed if its price moved.
     private void paint(Cell c, Stock s) {
-        int heat = shade(s.pct, CAPS[setting(2)]), ink = ink(heat);
-        c.box.setBackgroundColor(heat);
+        int heat = shade(s.pct, CAPS[setting(2)]), ink = ink(heat); // the box's colour is set in showRecord()
         c.name.setTextColor(ink);
         c.price.setTextColor(ink);
         c.pct.setTextColor(ink);
@@ -948,8 +981,10 @@ final class MarketBoard {
             c.diamond.getBackground().invalidateSelf();
             c.diamond.setTranslationX(inset + Math.round(t * (c.w - 2 * inset)) - d / 2);
             c.diamond.setVisibility(View.VISIBLE);
-        } else if (c.diamond != null) {
-            c.diamond.setVisibility(View.GONE);
+            showRecord(c, heat, record(s));
+        } else {
+            if (c.diamond != null) c.diamond.setVisibility(View.GONE);
+            showRecord(c, heat, 0);
         }
         Double was = lastPrice.put(s.symbol, s.price), wasPct = lastPct.put(s.symbol, s.pct);
         if (was == null || was == s.price) return;
@@ -1064,7 +1099,10 @@ final class MarketBoard {
             Stock s = copy(now.get(i));
             s.price = fresh.price;
             s.pct = fresh.pct;
+            s.dayHigh = fresh.dayHigh;
+            s.dayLow = fresh.dayLow;
             if (fresh.high52 > fresh.low52) { s.high52 = Math.max(fresh.high52, s.price); s.low52 = Math.min(fresh.low52, s.price); }
+            widen(s);
             List<Stock> next = new ArrayList<>(now);
             next.set(i, s);
             Cell c = cells.get(s.symbol);
@@ -1073,6 +1111,73 @@ final class MarketBoard {
             paint(c, s);
             return;
         }
+    }
+
+    // A 52-week high or low needs today's range: a source without it (NSE's list) is taken at its
+    // price, so the high and low take in the day's too.
+    private static void widen(Stock s) {
+        if (s.dayHigh > s.high52 && s.high52 > 0) s.high52 = s.dayHigh;
+        if (s.dayLow > 0 && s.dayLow < s.low52) s.low52 = s.dayLow;
+    }
+
+    // 1 if the stock touched its 52-week high today, -1 its low, else 0. The high wins if both.
+    static int record(Stock s) {
+        if (!(s.high52 > s.low52) || s.low52 <= 0) return 0;
+        double hi = s.dayHigh > 0 ? Math.max(s.dayHigh, s.price) : s.price;
+        double lo = s.dayLow > 0 ? Math.min(s.dayLow, s.price) : s.price;
+        if (hi >= s.high52 * (1 - 1e-6)) return 1;
+        if (lo <= s.low52 * (1 + 1e-6)) return -1;
+        return 0;
+    }
+
+    // A box at a 52-week high or low gets a white pill with a thin black edge in its top corner, and
+    // "52W HIGH" or "52W LOW" blinking inside it in dark text, so it reads on any box colour. The
+    // labels live on the grid's top layer, not in the boxes' rows: the rows are drawn once into GPU
+    // layers, and something changing inside one would make the GPU redraw that whole row every frame
+    // (what made the strip stutter before). Up here only the text's see-through changes, which the
+    // GPU applies without redrawing anything, in the frame the strip draws anyway.
+    private void showRecord(Cell c, int heat, int record) {
+        c.box.setBackgroundColor(heat);
+        if (record == 0) {
+            if (c.badge != null) c.badge.setVisibility(View.GONE);
+            records.remove(c);
+            return;
+        }
+        if (c.badge == null) { // made once, then only shown or hidden: adding views lays out the screen again
+            c.badgeText = new TextView(ctx) {
+                // Faded straight, not via an offscreen copy (slow on this GPU).
+                @Override public boolean hasOverlappingRendering() { return false; }
+            };
+            c.badgeText.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(15));
+            c.badgeText.setTextColor(0xFF161616); // dark on white: about 18:1
+            c.badgeText.setTypeface(semibold);
+            c.badgeText.setIncludeFontPadding(false);
+            c.badgeText.setLetterSpacing(0.04f);
+            c.badge = new FrameLayout(ctx);
+            c.badge.setPadding(px(7), px(2), px(7), px(3));
+            GradientDrawable pill = new GradientDrawable();
+            pill.setCornerRadius(px(4));
+            pill.setColor(0xFFFFFFFF);
+            pill.setStroke(Math.max(1, px(1)), 0xFF000000);
+            c.badge.setBackground(pill);
+            c.badge.addView(c.badgeText, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            FrameLayout corner = new FrameLayout(ctx); // the box's size, so the pill can sit in its corner
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+            lp.setMargins(0, px(7), px(7), 0);
+            corner.addView(c.badge, lp);
+            badges.addView(corner, at(c.x, c.gy, c.w, c.h));
+        }
+        c.badgeText.setText(record > 0 ? "52W HIGH" : "52W LOW");
+        c.badge.setVisibility(View.VISIBLE);
+        if (!records.contains(c)) records.add(c);
+    }
+
+    // Every frame while any record is shown: all labels blink together. Shown most of the time, then a
+    // quick fade out and back, well under the three flashes a second that can trouble some viewers.
+    private void blink(long now) {
+        float f = (now % BLINK_NS) / (float) BLINK_NS;
+        float a = f < 0.55f ? 1 : (float) (0.5 + 0.5 * Math.cos(2 * Math.PI * (f - 0.55f) / 0.45f));
+        for (Cell c : records) c.badgeText.setAlpha(a);
     }
 
     // A square turned 45 degrees.
@@ -1113,6 +1218,8 @@ final class MarketBoard {
         s.pct = o.pct;
         s.high52 = o.high52;
         s.low52 = o.low52;
+        s.dayHigh = o.dayHigh;
+        s.dayLow = o.dayLow;
         return s;
     }
 
@@ -1128,6 +1235,11 @@ final class MarketBoard {
                 s.pct = ((1 + o.pct / 100) * s.price / o.price - 1) * 100;
             }
             out.add(s);
+        }
+        // So the record marks can be seen: the first box at a 52-week high, the last at a low.
+        if (out.size() > 1) {
+            out.get(0).dayHigh = out.get(0).high52;
+            out.get(out.size() - 1).dayLow = out.get(out.size() - 1).low52;
         }
         return out;
     }
